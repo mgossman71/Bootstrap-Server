@@ -50,24 +50,56 @@ function selectRole(role) {
         `# 3. Run the bootstrap script\nsudo bash /tmp/bootstrap.sh --server ${ORIGIN} --role ${role}`;
 }
 
+// navigator.clipboard only exists on HTTPS or localhost. This page is usually
+// served over plain http on the LAN, where it is undefined, so check for it
+// before calling it and fall back to execCommand('copy').
 function copyCommand(elementId) {
-    const text = document.getElementById(elementId).textContent;
-    navigator.clipboard.writeText(text).then(() => {
-        const btn = document.getElementById(elementId).closest('.command-block').querySelector('.copy-btn');
-        btn.textContent = '✅ Copied!';
-        setTimeout(() => { btn.textContent = '📋 Copy'; }, 2000);
-    }).catch(() => {
-        // Fallback for non-HTTPS contexts
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-        const btn = document.getElementById(elementId).closest('.command-block').querySelector('.copy-btn');
-        btn.textContent = '✅ Copied!';
-        setTimeout(() => { btn.textContent = '📋 Copy'; }, 2000);
-    });
+    const el = document.getElementById(elementId);
+    const btn = el.closest('.command-block').querySelector('.copy-btn');
+    const text = el.textContent;
+
+    const done = (ok) => {
+        if (!ok) selectText(el); // leave it selected so Ctrl/Cmd+C works
+        btn.textContent = ok ? '✅ Copied!' : '⚠️ Press Ctrl+C';
+        clearTimeout(btn._resetTimer);
+        btn._resetTimer = setTimeout(() => { btn.textContent = '📋 Copy'; }, 2000);
+    };
+
+    if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(() => done(true), () => done(legacyCopy(text)));
+    } else {
+        done(legacyCopy(text));
+    }
+}
+
+function legacyCopy(text) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '0';
+    ta.style.left = '0';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    let ok = false;
+    try {
+        ok = document.execCommand('copy');
+    } catch (e) {
+        ok = false;
+    }
+    document.body.removeChild(ta);
+    return ok;
+}
+
+function selectText(el) {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
 }
 
 // Initialize with VM role selected
