@@ -1,0 +1,105 @@
+---
+# playbooks/tasks/ssh-safety.yml - runs first in every playbook (tag: always)
+#
+# Nothing this app does may cut off SSH. This finds the addresses of the
+# people logged in over SSH right now and works out, for the roles that run
+# later:
+#   ssh_safety.peers   - client IPs; fail2ban never bans them
+#   ssh_safety.docker  - extra daemon.json keys moving Docker's bridge and
+#                        address pools off a client's network ({} = defaults)
+#   ssh_safety.lxc     - lxcbr0 settings on a subnet no client is on
+# Only logged-in sessions (loginctl / who) count, never half-open
+# connections, so an attacker mid-brute-force is never whitelisted.
+
+- name: Find SSH clients and networks that must stay reachable
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      {
+        for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do
+          loginctl show-session "$s" -p RemoteHost --value 2>/dev/null
+        done
+        who 2>/dev/null | sed -n 's/.*(\([^()]*\))[[:space:]]*$/\1/p'
+      } | python3 -c '
+      import ipaddress, json, subprocess, sys
+
+      peers = []
+      for tok in sys.stdin.read().split():
+          try:
+              a = ipaddress.ip_address(tok.split("%")[0])
+          except ValueError:
+              continue
+          if a.version == 6 and a.ipv4_mapped:
+              a = a.ipv4_mapped
+          if not a.is_loopback and a not in peers:
+              peers.append(a)
+
+      def run(*cmd):
+          try:
+              return subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+          except Exception:
+              return ""
+
+      # Networks already routed on this host (skip our own bridges).
+      routes = []
+      for line in run("ip", "-4", "route", "show").splitlines():
+          f = line.split()
+          if f and "/" in f[0] and " dev lxcbr0" not in line and " dev docker0" not in line:
+              try:
+                  routes.append(ipaddress.ip_network(f[0], strict=False))
+              except ValueError:
+                  pass
+
+      def free(net):
+          n = ipaddress.ip_network(net)
+          return not any(a.version == 4 and a in n for a in peers) and not any(n.overlaps(r) for r in routes)
+
+      def routed(a):
+          return " via " in run("ip", "route", "get", str(a))
+
+      # Docker puts docker0 on 172.17.0.0/16 and new networks in
+      # 172.16.0.0/12 and 192.168.0.0/16. A client on one of those, reached
+      # through a gateway, would have its replies sent into a Docker bridge.
+      docker = {}
+      clash = [a for a in peers if a.version == 4 and (
+          a in ipaddress.ip_network("172.16.0.0/12")
+          or (a in ipaddress.ip_network("192.168.0.0/16") and routed(a)))]
+      if clash:
+          cands = [n for n in ("10.%d.0.0/16" % i for i in range(210, 250)) if free(n)]
+          if len(cands) >= 2:
+              bridge = ipaddress.ip_network(cands[0])
+              docker = {
+                  "bip": "%s/24" % (bridge.network_address + 1),
+                  "default-address-pools": [{"base": cands[1], "size": 24}],
+              }
+
+      lxc = None
+      for i in [3] + list(range(4, 255)):
+          if free("10.0.%d.0/24" % i):
+              lxc = {"addr": "10.0.%d.1" % i, "network": "10.0.%d.0/24" % i,
+                     "dhcp_range": "10.0.%d.2,10.0.%d.254" % (i, i)}
+              break
+
+      print(json.dumps({"peers": [str(a) for a in peers], "docker": docker,
+                        "lxc": lxc or {"addr": "10.0.3.1", "network": "10.0.3.0/24",
+                                       "dhcp_range": "10.0.3.2,10.0.3.254"}}))
+      '
+  register: ssh_safety_raw
+  changed_when: false
+  failed_when: false
+  tags: [always]
+
+# If detection fails, carry on with stock settings rather than abort.
+- name: Record SSH safety facts
+  ansible.builtin.set_fact:
+    ssh_safety: >-
+      {{ ssh_safety_raw.stdout | from_json if ssh_safety_raw.rc == 0 and ssh_safety_raw.stdout.startswith('{')
+         else {'peers': [], 'docker': {}, 'lxc': {'addr': '10.0.3.1', 'network': '10.0.3.0/24', 'dhcp_range': '10.0.3.2,10.0.3.254'}} }}
+  tags: [always]
+
+- name: Show SSH clients that will stay reachable
+  ansible.builtin.debug:
+    msg: >-
+      SSH clients: {{ ssh_safety.peers | join(', ') if ssh_safety.peers else 'none logged in over SSH' }}.
+      {{ 'Docker networks moved to ' ~ ssh_safety.docker['bip'] ~ ' to avoid them.' if ssh_safety.docker else '' }}
+  tags: [always]

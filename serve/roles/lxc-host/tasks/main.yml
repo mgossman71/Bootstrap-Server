@@ -3,6 +3,8 @@
 # Tags: lxc-host
 # Bridge (lxcbr0, 10.0.3.1/24) plus DHCP/DNS come from the lxc-net service
 # shipped with the lxc package; it runs its own dnsmasq on lxcbr0.
+# The subnet is 10.0.3.0/24 unless an SSH client or an existing route is on
+# it, in which case playbooks/tasks/ssh-safety.yml picks a free 10.0.x.0/24.
 
 - name: Check if systemd is running
   ansible.builtin.stat:
@@ -37,10 +39,10 @@
     content: |
       USE_LXC_BRIDGE="true"
       LXC_BRIDGE="lxcbr0"
-      LXC_ADDR="10.0.3.1"
+      LXC_ADDR="{{ ssh_safety.lxc.addr | default('10.0.3.1') }}"
       LXC_NETMASK="255.255.255.0"
-      LXC_NETWORK="10.0.3.0/24"
-      LXC_DHCP_RANGE="10.0.3.2,10.0.3.254"
+      LXC_NETWORK="{{ ssh_safety.lxc.network | default('10.0.3.0/24') }}"
+      LXC_DHCP_RANGE="{{ ssh_safety.lxc.dhcp_range | default('10.0.3.2,10.0.3.254') }}"
       LXC_DHCP_MAX="253"
     mode: '0644'
   notify: Restart lxc-net

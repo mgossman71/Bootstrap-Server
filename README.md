@@ -56,6 +56,7 @@ The `docker-compose.yml` bind-mounts `./serve` into the container. Edit files in
 - **Firewall**: Off by default. Set `ufw_enable: true` in `serve/roles/security/defaults/main.yml` to deny incoming except SSH (every port sshd listens on is allowed before the deny is set)
 - **fail2ban**: On by default (5 failed SSH logins in 10 min → 1 hour ban). Localhost and private LAN ranges are never banned; change `fail2ban_ignoreip` in `serve/roles/security/defaults/main.yml`
 - **SSH rules**: Root login and password login are on by default (`ssh_permit_root_login`, `ssh_password_auth`). Edit `serve/roles/security/defaults/main.yml` and the drop-in task in `serve/roles/security/tasks/main.yml` (written to `/etc/ssh/sshd_config.d/00-bootstrap.conf`)
+- **SSH is never cut off**: Every run first records who is logged in over SSH (`serve/playbooks/tasks/ssh-safety.yml`). Those IPs are added to the fail2ban whitelist, and Docker's bridge/pools and `lxcbr0` are moved off any network they connect from. IPv6 forwarding is left off so the host keeps its IPv6 address. After reconfiguring, the playbook checks that sshd is valid and listening. When the run ends, `bootstrap.sh` checks again and repairs SSH if needed. The script also keeps running if your SSH session drops mid-run
 - **All playbooks are idempotent** — safe to run multiple times
 
 ## Project Structure

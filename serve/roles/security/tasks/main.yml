@@ -95,18 +95,28 @@
   tags: [security]
 
 # Ubuntu 24.04 socket-activates sshd via ssh.socket; the unit is ssh, not sshd.
-- name: Check for ssh.socket
-  ansible.builtin.command:
-    cmd: systemctl list-unit-files ssh.socket
-  register: ssh_socket_unit
+# Keep whichever mode the host already uses: starting ssh.socket while a
+# standalone ssh.service holds port 22 fails, and switching modes mid-run
+# risks dropping the listener.
+- name: Work out how sshd is started
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      if systemctl is-active --quiet ssh.service && ! systemctl is-active --quiet ssh.socket; then
+        echo ssh
+      elif systemctl list-unit-files ssh.socket 2>/dev/null | grep -q '^ssh.socket'; then
+        echo ssh.socket
+      else
+        echo ssh
+      fi
+  register: ssh_unit
   changed_when: false
-  failed_when: false
   when: systemd_running.stat.exists
   tags: [security]
 
 - name: Ensure ssh is running (systemd)
   ansible.builtin.systemd:
-    name: "{{ 'ssh.socket' if 'ssh.socket' in ssh_socket_unit.stdout else 'ssh' }}"
+    name: "{{ ssh_unit.stdout }}"
     enabled: yes
     state: started
   when: systemd_running.stat.exists
@@ -127,13 +137,18 @@
   changed_when: false
   tags: [security]
 
-- name: Verify sshd accepts connections
-  ansible.builtin.wait_for:
-    host: 127.0.0.1
-    port: "{{ item }}"
-    timeout: 20
-    search_regex: SSH-
+# Config must be valid and something (sshd or ssh.socket) must be listening
+# on every configured port. Works whatever ListenAddress is set to.
+- name: Verify sshd is valid and listening
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: /usr/sbin/sshd -t && ss -Hltn "sport = :{{ item }}" | grep -q .
   loop: "{{ sshd_ports.stdout_lines if sshd_ports.stdout_lines | length > 0 else ['22'] }}"
+  register: sshd_listening
+  until: sshd_listening.rc == 0
+  retries: 10
+  delay: 2
+  changed_when: false
   when: systemd_running.stat.exists
   tags: [security]
 
@@ -201,12 +216,14 @@
     - "'Status: active' in ufw_status.stdout"
   tags: [security]
 
+# Also whitelists everyone logged in over SSH during this run (from
+# playbooks/tasks/ssh-safety.yml), wherever they connect from.
 - name: Configure fail2ban sshd jail
   ansible.builtin.copy:
     dest: /etc/fail2ban/jail.d/sshd.local
     content: |
       [DEFAULT]
-      ignoreip = {{ fail2ban_ignoreip }}
+      ignoreip = {{ ([fail2ban_ignoreip] + (ssh_safety.peers | default([]))) | join(' ') }}
 
       [sshd]
       enabled = true

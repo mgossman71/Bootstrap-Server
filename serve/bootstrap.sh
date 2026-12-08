@@ -16,7 +16,11 @@ set -euo pipefail
 LOG_DIR="/var/log/bootstrap"
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/run-$(date +%Y%m%d-%H%M%S).log"
-exec > >(tee -a "$LOG_FILE") 2>&1
+# If the SSH session running this drops, keep going: dying half-way through
+# reconfiguring sshd is how a host gets locked out. tee keeps writing the log
+# after the terminal is gone.
+trap '' HUP
+exec > >(tee --output-error=warn -a "$LOG_FILE") 2>&1
 
 # Trap unexpected exits so the user sees an error instead of nothing
 trap 'rc=$?; echo ""; echo "  [FATAL] Script died unexpectedly at line $LINENO (exit code $rc)"; echo "  Full log: $LOG_FILE"; echo "  Re-run with: bash -x $0 --server <url> --role <role>"' ERR
@@ -274,6 +278,7 @@ for f in \
     "playbooks/vm-setup.yml" \
     "playbooks/lxc-setup.yml" \
     "playbooks/security-only.yml" \
+    "playbooks/tasks/ssh-safety.yml" \
     "roles/common/tasks/main.yml" \
     "roles/common/defaults/main.yml" \
     "roles/security/tasks/main.yml" \
@@ -317,6 +322,63 @@ ansible-playbook \
     $EXTRA_ARGS \
     $VERBOSE_FLAG
 ANSIBLE_EXIT=$?
+
+# === SSH SAFETY NET =========================================
+# Whatever the playbook did, or failed to do, SSH must still work when this
+# script exits. Check it, and if it is broken, undo what this app changes.
+sshd_ports() {
+    local p
+    p=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' | sort -u)
+    echo "${p:-22}"
+}
+ssh_healthy() {
+    command -v sshd >/dev/null 2>&1 || return 1
+    mkdir -p /run/sshd
+    sshd -t >/dev/null 2>&1 || return 1
+    local p
+    for p in $(sshd_ports); do
+        ss -Hltn "sport = :$p" 2>/dev/null | grep -q . || return 1
+    done
+}
+ssh_restart() {
+    [[ -d /run/systemd/system ]] || { /usr/sbin/sshd 2>/dev/null; return 0; }
+    systemctl daemon-reload || true
+    if systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
+        systemctl restart ssh.socket || true
+    fi
+    systemctl restart ssh || true
+}
+
+SSH_STATUS="ok"
+if ! ssh_healthy; then
+    sleep 3; ssh_healthy || SSH_STATUS="broken"
+fi
+if [[ "$SSH_STATUS" == "broken" ]]; then
+    err "SSH is not accepting connections - restoring it"
+    apt-get install -y openssh-server >/dev/null 2>&1 || true
+    ssh-keygen -A >/dev/null 2>&1 || true
+    if ! sshd -t >/dev/null 2>&1 && [[ -f /etc/ssh/sshd_config.d/00-bootstrap.conf ]]; then
+        warn "Moving /etc/ssh/sshd_config.d/00-bootstrap.conf to $LOG_DIR/"
+        mv -f /etc/ssh/sshd_config.d/00-bootstrap.conf "$LOG_DIR/00-bootstrap.conf.disabled"
+    fi
+    if ! sshd -t >/dev/null 2>&1 && [[ -f /usr/share/openssh/sshd_config ]]; then
+        warn "sshd_config still invalid - restoring the stock file (old one saved in $LOG_DIR/)"
+        cp -f /etc/ssh/sshd_config "$LOG_DIR/sshd_config.broken" 2>/dev/null || true
+        cp -f /usr/share/openssh/sshd_config /etc/ssh/sshd_config
+    fi
+    if command -v ufw >/dev/null 2>&1; then
+        for p in $(sshd_ports); do ufw allow "$p/tcp" >/dev/null 2>&1 || true; done
+    fi
+    ssh_restart
+    sleep 2
+    if ssh_healthy; then
+        SSH_STATUS="restored"
+        ok "SSH restored"
+    else
+        err "SSH could NOT be restored automatically - fix it from the console before logging out:"
+        echo "    sshd -t; systemctl status ssh ssh.socket; journalctl -u ssh -n 50"
+    fi
+fi
 
 # === FINAL SUMMARY ==========================================
 # Always print a visible state-check summary so the user can see what
@@ -386,6 +448,12 @@ if command -v sshd >/dev/null 2>&1 && mkdir -p /run/sshd && SSHD_EFFECTIVE=$(ssh
     PA=$(awk '$1 == "passwordauthentication" {print $2}' <<<"$SSHD_EFFECTIVE")
     printf "  ${CYAN}~${NC} %-26s PermitRootLogin=%s PasswordAuth=%s\n" "sshd" "${PRL:-default}" "${PA:-default}"
 fi
+
+case "$SSH_STATUS" in
+    ok)       printf "  ${GREEN}+${NC} %-26s listening on port(s) %s\n" "ssh reachable" "$(sshd_ports | tr '\n' ' ')" ;;
+    restored) printf "  ${YELLOW}!${NC} %-26s was broken, restored by safety net\n" "ssh reachable" ;;
+    *)        printf "  ${RED}x${NC} %-26s NOT listening - fix from the console\n" "ssh reachable" ;;
+esac
 
 if [[ -f /etc/sysctl.d/99-bootstrap.conf ]]; then
     printf "  ${GREEN}+${NC} %-26s applied (/etc/sysctl.d/99-bootstrap.conf)\n" "sysctl hardening"

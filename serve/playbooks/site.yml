@@ -5,6 +5,13 @@
   become: true
   gather_facts: true
 
+  # Runs on every invocation, whatever --tags says, so later roles know
+  # which SSH clients must stay reachable.
+  pre_tasks:
+    - name: SSH safety checks
+      ansible.builtin.import_tasks: tasks/ssh-safety.yml
+      tags: [always]
+
   roles:
     - common
     - network

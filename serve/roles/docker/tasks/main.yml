@@ -11,6 +11,17 @@
     state: present
   tags: [docker]
 
+- name: Set Docker daemon settings
+  ansible.builtin.set_fact:
+    docker_daemon_config:
+      log-driver: json-file
+      log-opts:
+        max-size: 10m
+        max-file: "3"
+      storage-driver: overlay2
+      live-restore: true
+  tags: [docker]
+
 - name: Create keyrings directory
   ansible.builtin.file:
     path: /etc/apt/keyrings
@@ -38,6 +49,25 @@
     update_cache: yes
   tags: [docker]
 
+# Written before Docker is installed so its first start already uses it.
+- name: Create Docker config directory
+  ansible.builtin.file:
+    path: /etc/docker
+    state: directory
+    mode: '0755'
+  tags: [docker]
+
+# ssh_safety.docker (playbooks/tasks/ssh-safety.yml) moves docker0 and the
+# address pools off any network an SSH client connects from, so Docker's
+# bridges never swallow the replies to an SSH session.
+- name: Configure Docker daemon
+  ansible.builtin.copy:
+    dest: /etc/docker/daemon.json
+    content: "{{ docker_daemon_config | combine(ssh_safety.docker | default({})) | to_nice_json }}\n"
+    mode: '0644'
+  notify: Restart docker
+  tags: [docker]
+
 - name: Install Docker CE
   ansible.builtin.apt:
     name:
@@ -61,28 +91,4 @@
     enabled: yes
     state: started
   when: systemd_running.stat.exists
-  tags: [docker]
-
-- name: Create Docker config directory
-  ansible.builtin.file:
-    path: /etc/docker
-    state: directory
-    mode: '0755'
-  tags: [docker]
-
-- name: Configure Docker daemon
-  ansible.builtin.copy:
-    dest: /etc/docker/daemon.json
-    content: |
-      {
-        "log-driver": "json-file",
-        "log-opts": {
-          "max-size": "10m",
-          "max-file": "3"
-        },
-        "storage-driver": "overlay2",
-        "live-restore": true
-      }
-    mode: '0644'
-  notify: Restart docker
   tags: [docker]
