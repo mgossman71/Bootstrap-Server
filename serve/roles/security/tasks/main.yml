@@ -112,20 +112,35 @@
   when: systemd_running.stat.exists
   tags: [security]
 
-- name: Install UFW
-  ansible.builtin.apt:
-    name: ufw
-    state: present
-  when: ufw_enable | bool
+# Apply the SSH restart now and prove sshd still accepts connections, so a
+# broken SSH setup fails the run loudly instead of surfacing as a lockout.
+- name: Apply pending SSH restart
+  ansible.builtin.meta: flush_handlers
   tags: [security]
 
-# Allow every port sshd actually listens on (not just 22) before any deny
-# rule exists, so turning UFW on can never cut off SSH.
+# Also used by UFW below: every port sshd listens on (not just 22) is allowed
+# before any deny rule exists, so turning UFW on can never cut off SSH.
 - name: Find ports sshd listens on
   ansible.builtin.shell:
     cmd: /usr/sbin/sshd -T | awk '$1 == "port" {print $2}' | sort -u
   register: sshd_ports
   changed_when: false
+  tags: [security]
+
+- name: Verify sshd accepts connections
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: "{{ item }}"
+    timeout: 20
+    search_regex: SSH-
+  loop: "{{ sshd_ports.stdout_lines if sshd_ports.stdout_lines | length > 0 else ['22'] }}"
+  when: systemd_running.stat.exists
+  tags: [security]
+
+- name: Install UFW
+  ansible.builtin.apt:
+    name: ufw
+    state: present
   when: ufw_enable | bool
   tags: [security]
 
